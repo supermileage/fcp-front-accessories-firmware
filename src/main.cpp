@@ -1,200 +1,182 @@
-#include <Arduino.h>
-#include <SPI.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_ILI9341.h>
+/*These kind of comments are just titles*/
+//These kinds of comments, when on their own new line, are meant to be replaced with code
+//These kinds of comments, when to the right of a line of code, are just meant to be in-line comments
 
-constexpr uint8_t TFT_CLK = 13;
-constexpr uint8_t TFT_MISO = 12;
-constexpr uint8_t TFT_MOSI = 11;
-constexpr uint8_t TFT_DC = 9;
-constexpr uint8_t TFT_CS = 10;
-constexpr uint8_t TFT_RST = 8;
-constexpr uint8_t THROTTLE_IN = A0;
-constexpr uint8_t TACH_IN = 2;
+/*Libraries*/
+#include "SPI.h"
+#include "Adafruit_GFX.h"
+#include "Adafruit_ILI9341.h"
+#include "mcp2515_can.h"
 
-// H24V40A TC output with the 4-pole 60LH350A: 100 Hz = 1,000 motor rpm.
-constexpr uint8_t TACH_PULSES_PER_MOTOR_REV = 6;
-constexpr float WHEEL_RADIUS_M = 0.24f;
-constexpr float WHEEL_CIRCUMFERENCE_M = 2.0f * PI * WHEEL_RADIUS_M;
-// Example reduction from the vehicle model. Set this to the installed ratio.
-constexpr float MOTOR_REVS_PER_WHEEL_REV = 20.0f;
-constexpr uint32_t SPEED_UPDATE_US = 250000UL;
-static_assert(MOTOR_REVS_PER_WHEEL_REV > 0 && WHEEL_RADIUS_M > 0,
-              "Wheel radius and reduction must be positive.");
+/*Colour definitions*/
+#define ILI9341_BLACK       0x0000  ///<   0,   0,   0
+#define ILI9341_NAVY        0x000F  ///<   0,   0, 123
+#define ILI9341_DARKGREEN   0x03E0  ///<   0, 125,   0
+#define ILI9341_DARKCYAN    0x03EF  ///<   0, 125, 123
+#define ILI9341_MAROON      0x7800  ///< 123,   0,   0
+#define ILI9341_PURPLE      0x780F  ///< 123,   0, 123
+#define ILI9341_OLIVE       0x7BE0  ///< 123, 125,   0
+#define ILI9341_LIGHTGREY   0xC618  ///< 198, 195, 198
+#define ILI9341_DARKGREY    0x7BEF  ///< 123, 125, 123
+#define ILI9341_BLUE        0x001F  ///<   0,   0, 255
+#define ILI9341_GREEN       0x07E0  ///<   0, 255,   0
+#define ILI9341_CYAN        0x07FF  ///<   0, 255, 255
+#define ILI9341_RED         0xF800  ///< 255,   0,   0
+#define ILI9341_MAGENTA     0xF81F  ///< 255,   0, 255
+#define ILI9341_YELLOW      0xFFE0  ///< 255, 255,   0
+#define ILI9341_WHITE       0xFFFF  ///< 255, 255, 255
+#define ILI9341_ORANGE      0xFD20  ///< 255, 165,   0
+#define ILI9341_GREENYELLOW 0xAFE5  ///< 173, 255,  41
+#define ILI9341_PINK        0xFC18  ///< 255, 130, 198
 
-// Defaults for a 5 V Nano or Uno R3 with the 10-bit ADC.
-// If needed, replace these with the idle and full-throttle counts from Serial.
-constexpr int THROTTLE_IDLE_ADC = 0;
-constexpr int THROTTLE_FULL_ADC = 1023;
-constexpr int THROTTLE_ADC_SPAN = THROTTLE_FULL_ADC - THROTTLE_IDLE_ADC;
-static_assert(THROTTLE_ADC_SPAN > 0, "Full throttle must read higher than idle.");
+/*Pinouts to match the TFT display*/
+#define TFT_CLK 13
+#define TFT_MISO 12
+#define TFT_MOSI 11
+#define TFT_DC 9
+#define TFT_CS 10
+#define TFT_RST 8
+#define THROTTLE_IN 14 //A0 analog pin
+//#define CAN_CS ##
 
-constexpr int16_t BAR_X = 12;
-constexpr int16_t BAR_Y = 162;
-constexpr int16_t BAR_WIDTH = 296;
-constexpr int16_t BAR_HEIGHT = 18;
+/*Initializing TFT object*/
+Adafruit_ILI9341 tft = Adafruit_ILI9341(TFT_CS, TFT_DC, TFT_MOSI, TFT_CLK, TFT_RST, TFT_MISO);
 
-Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_MOSI, TFT_CLK, TFT_RST, TFT_MISO);
+/*Constans*/
+#define RAW_THROTTLE_MIN 0.83
+#define RAW_THROTTLE_MAX 4.37
 
-volatile uint32_t tachPulseCount = 0;
-uint32_t lastSpeedSampleUs = 0;
+/*Variables*/
+float throttle_in = 0.0;
+// float wheel_speed = 
+// float latitude = 
+// float longitude = 
+// etc...
 
-void countTachPulse() {
-  ++tachPulseCount;
-}
+/*CAN STUFF*/
+#define CAN_SPEED CAN_500KBPS
+#define CAN_CONTROLLER_SPEED MCP_8MHz
+//#define CAN_GPS_ID    HAVE TO DEFINE OURSELVES, ALL OF THE CAN STUFF WILL DEPEND ON HOW WE EDIT KEVIN'S TELEM FIRMWARE
+mcp2515_can can(CAN_CS);
 
-void drawDashboard() {
-  tft.setTextSize(2);
-  tft.setTextColor(ILI9341_CYAN);
-  tft.setCursor(10, 10);
-  tft.print(F("SUPERMILEAGE"));
-  tft.drawFastHLine(10, 35, 300, ILI9341_CYAN);
+/*This struct contains all the components of a CAN message. dataLength must be <= 8, and the first [dataLength] 
+positions of data[] must contain valid data*/
+typedef uint8_t CanBuffer[8];
+	struct CanMessage {
+			uint32_t id;
+			uint8_t dataLength;
+			CanBuffer data;
+	};
 
-  tft.setTextColor(ILI9341_WHITE);
-  tft.setCursor(10, 45);
-  tft.print(F("WHEEL SPEED"));
-  tft.setCursor(235, 100);
-  tft.print(F("km/hr"));
-
-  tft.setCursor(10, 135);
-  tft.print(F("THROTTLE:"));
-  tft.drawRect(BAR_X - 2, BAR_Y - 2, BAR_WIDTH + 4, BAR_HEIGHT + 4,
-               ILI9341_WHITE);
-
-  tft.setTextColor(ILI9341_GREEN);
-  tft.setCursor(10, 195);
-  tft.print(F("GPS: DEMO"));
-  tft.setTextColor(ILI9341_WHITE);
-  tft.setTextSize(1);
-  tft.setCursor(10, 220);
-  tft.print(F("49.2606, -123.2460"));
-}
-
-void drawWheelSpeed(float speedKmh) {
-  // The readout has space for three digits and one decimal place.
-  constexpr uint16_t OUT_OF_RANGE = 10000;
-  static uint16_t previousTenths = UINT16_MAX;
-  const float roundedTenths = speedKmh * 10.0f + 0.5f;
-  const uint16_t tenths = roundedTenths < OUT_OF_RANGE
-      ? static_cast<uint16_t>(roundedTenths) : OUT_OF_RANGE;
-  if (tenths == previousTenths) {
-    return;
-  }
-  previousTenths = tenths;
-
-  tft.setTextSize(7);
-  tft.setTextColor(ILI9341_WHITE, ILI9341_BLACK);
-  tft.setCursor(10, 70);
-  if (tenths == OUT_OF_RANGE) {
-    tft.print(F("---.-"));
-    return;
-  }
-  if (tenths < 100) {
-    tft.print(F("  "));
-  } else if (tenths < 1000) {
-    tft.print(' ');
-  }
-  tft.print(tenths / 10);
-  tft.print('.');
-  tft.print(tenths % 10);
-}
-
-void updateWheelSpeed() {
-  if (micros() - lastSpeedSampleUs < SPEED_UPDATE_US) {
-    return;
-  }
-
-  // Snapshot the counter and time together on the Nano's 8-bit MCU.
-  noInterrupts();
-  const uint32_t sampleUs = micros();
-  const uint32_t pulses = tachPulseCount;
-  tachPulseCount = 0;
-  interrupts();
-
-  const uint32_t elapsedUs = sampleUs - lastSpeedSampleUs;
-  lastSpeedSampleUs = sampleUs;
-  const float tachHz = pulses * 1000000.0f / elapsedUs;
-  const float motorRpm = tachHz * 60.0f / TACH_PULSES_PER_MOTOR_REV;
-  const float wheelRpm = motorRpm / MOTOR_REVS_PER_WHEEL_REV;
-  const float speedKmh = wheelRpm * WHEEL_CIRCUMFERENCE_M * 0.06f;
-
-  drawWheelSpeed(speedKmh);
-  Serial.print(F("TC="));
-  Serial.print(tachHz, 1);
-  Serial.print(F(" Hz  Motor RPM="));
-  Serial.print(motorRpm, 0);
-  Serial.print(F("  Speed="));
-  Serial.print(speedKmh, 1);
-  Serial.println(F(" km/hr"));
-}
-
-void drawThrottle(int percent) {
-  static int16_t previousWidth = 0;
-  const int16_t width = BAR_WIDTH * percent / 100;
-
-  if (width > previousWidth) {
-    tft.fillRect(BAR_X + previousWidth, BAR_Y, width - previousWidth,
-                 BAR_HEIGHT, ILI9341_GREEN);
-  } else if (width < previousWidth) {
-    tft.fillRect(BAR_X + width, BAR_Y, previousWidth - width,
-                 BAR_HEIGHT, ILI9341_BLACK);
-  }
-  previousWidth = width;
-
-  tft.setTextSize(2);
-  tft.setTextColor(ILI9341_WHITE, ILI9341_BLACK);
-  tft.setCursor(150, 135);
-  tft.print(percent);
-  tft.print(F("%  "));  // Clear trailing characters when the value gets shorter.
-}
 
 void setup() {
+  /*Serial*/
   Serial.begin(9600);
-  Serial.println(F("ILI9341 Test!"));
-  pinMode(THROTTLE_IN, INPUT);
-  // Connect a logic-compatible TC signal here, referenced to controller P-.
-  pinMode(TACH_IN, INPUT);
+  Serial.println("ILI9341 Test!"); 
 
+  /*Pin modes*/
+  pinMode(THROTTLE_IN, INPUT);
+  //pinMode(TACH_IN); etc...
+  //pinMode(CAN_CS, INPUT);
+
+  /*Truly no idea what "rotation" does though it does sound funny, this is just a necessary initialization for the display*/
   tft.begin();
   tft.setRotation(1);
   tft.fillScreen(ILI9341_BLACK);
-  drawDashboard();
-  drawWheelSpeed(0.0f);
 
-  Serial.print(F("Display Power Mode: 0x"));
-  Serial.println(tft.readcommand8(ILI9341_RDMODE), HEX);
-  Serial.print(F("MADCTL Mode: 0x"));
-  Serial.println(tft.readcommand8(ILI9341_RDMADCTL), HEX);
-  Serial.print(F("Pixel Format: 0x"));
-  Serial.println(tft.readcommand8(ILI9341_RDPIXFMT), HEX);
-  Serial.print(F("Image Format: 0x"));
-  Serial.println(tft.readcommand8(ILI9341_RDIMGFMT), HEX);
-  Serial.print(F("Self Diagnostic: 0x"));
-  Serial.println(tft.readcommand8(ILI9341_RDSELFDIAG), HEX);
+  // Title
+  tft.setCursor(10, 10);
+  tft.setTextSize(2);
+  tft.setTextColor(ILI9341_CYAN);
+  tft.print("SUPERMILEAGE");
 
-  lastSpeedSampleUs = micros();
-  attachInterrupt(digitalPinToInterrupt(TACH_IN), countTachPulse, RISING);
+  tft.drawFastHLine(10, 35, 300, ILI9341_CYAN);
+
+  // Wheel speed title
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setTextSize(2);
+  tft.setCursor(10, 45);
+  tft.print("WHEEL SPEED");
+
+  /*Wheel speed units*/
+  tft.setTextSize(2);
+  tft.setCursor(190, 100);
+  tft.print("km/h");
+
+  // Throttle
+  tft.setCursor(10, 135);
+  tft.print("THROTTLE: ");
+
+  tft.drawRect(10, 160, 300, 22, ILI9341_WHITE);
+  tft.fillRect(12, 162, 118, 18, ILI9341_GREEN);
+
+  // GPS status BLANK FOR NOW
+  tft.setTextColor(ILI9341_GREEN);
+  tft.setCursor(10, 195);
+  tft.print("GPS:");
+
+  SPI.begin();
+  can.begin(CAN_SPEED, CAN_CONTROLLER_SPEED);
 }
+
 
 void loop() {
-  updateWheelSpeed();
+  /*Read, process, and display throttle, wheel angle, and gps*/
+  sensor_handle();
+  gps_handle();
 
-  static int previousPercent = -1;
-  const int raw = analogRead(THROTTLE_IN);
-  const int limited = constrain(raw, THROTTLE_IDLE_ADC, THROTTLE_FULL_ADC);
-  const int percent = ((limited - THROTTLE_IDLE_ADC) * 100L +
-                       THROTTLE_ADC_SPAN / 2) / THROTTLE_ADC_SPAN;
-
-  Serial.print(F("ADC="));
-  Serial.print(raw);
-  Serial.print(F("  Throttle="));
-  Serial.print(percent);
-  Serial.println('%');
-
-  if (percent != previousPercent) {
-    drawThrottle(percent);
-    previousPercent = percent;
-  }
-
-  delay(50);
+  //Long delay just used for debugging for now
+  delay(1);
+  
+  /*This is a current jank solution to solve the problem of the throttle writing over itself in place (i.e. the
+  characters were getting printed on top of each other, so our solution was to print a black copy of each
+  character before printing the new character. In theory we'd have to do this for wheel speed and GPS as well)*/
+  tft.setCursor(150, 135);
+  tft.setTextSize(2);
+  tft.setTextColor(ILI9341_BLACK);
+  tft.print(throttle_in);
 }
+
+void sensor_handle() {
+  throttle_in = analogRead(THROTTLE_IN);
+  //wheel_speed_in = ;
+  
+  //process throttle in
+  //process wheel speed in
+
+  /*Throttle*/
+  tft.setTextSize(2);
+  tft.setCursor(150, 135);
+  tft.print(throttle_in);
+
+  /*Wheel speed*/
+  tft.setTextSize(7);
+  tft.setCursor(10, 70);
+  //tft.print(SOME_WHEEL_SPEED_VAR);
+}
+
+void gps_handle(){
+  if (can.checkReceive() == CAN_MSGAVAIL) {
+    CanMessage message;
+    message.id = 0;
+    message.dataLength = 8;
+    can.readMsgBuf(&message.dataLength, message.data); 
+    // Polling based read of CAN message
+    message.id = can.getCanId();
+    if (message.id == CAN_GPS_ID) {
+      //process and display GPS CAN message
+    }
+  }
+}
+
+/*  Potentially useful diagnostics stuff for later
+  uint8_t x = tft.readcommand8(ILI9341_RDMODE);
+  Serial.print("Display Power Mode: 0x"); Serial.println(x, HEX);
+  x = tft.readcommand8(ILI9341_RDMADCTL);
+  Serial.print("MADCTL Mode: 0x"); Serial.println(x, HEX);
+  x = tft.readcommand8(ILI9341_RDPIXFMT);
+  Serial.print("Pixel Format: 0x"); Serial.println(x, HEX);
+  x = tft.readcommand8(ILI9341_RDIMGFMT);
+  Serial.print("Image Format: 0x"); Serial.println(x, HEX);
+  x = tft.readcommand8(ILI9341_RDSELFDIAG);
+  Serial.print("Self Diagnostic: 0x"); Serial.println(x, HEX); */
